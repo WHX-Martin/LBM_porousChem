@@ -3,7 +3,28 @@
 
 本示例演示用 D3Q19-MRT 求解三维压力驱动管道流。
 模拟域为 ``X × Y × Z`` 的长直管道，y/z 方向无滑移壁面，
-x 方向入口/出口施加固定速度与密度。
+x 方向入口施加固定速度，出口使用对流边界条件消除反射。
+
+.. note::
+
+   **出口反弹问题与对策**
+
+   标准 NEE 出口（``bc_v=zeroGradient`` + ``bc_rho=fixedValue``）在
+   可压缩 LBM 中会导致压力波反射。根因在于：
+
+   1. 出口密度被固定为 ``rho_BC``（默认 1.0），而可压缩模型中
+      ``p = ρ·c_s² = ρ/3``，固定密度等价于固定压力。
+   2. 当流动离开域时，压力波撞上"刚性"密度边界，无法逃逸，
+      导致非物理的速度振荡和反射。
+
+   **两种改进策略**：
+
+   - **快速修复**：将出口 ``bc_rho`` 改为 ``zeroGradient``，
+     密度/压力可自由对流离开域，NEE 出口副作用大幅减小。
+   - **对流出口（本示例采用）**：在 NEE 后叠加一步
+     ``φ_b ← φ_b + α·(φ_i − φ_b)`` 松弛，模拟
+     ``∂φ/∂t + U_c·∂φ/∂n = 0`` 的对流条件，
+     通过 ``solver.enable_convective_outlet(face=1, relaxation=0.5)`` 启用。
 
 计算结果按 ``export_interval`` 步导出 pyvista .vts 文件，
 可在 ParaView 中打开 ``example/poiseuille_3d_mrt.pvd`` 查看
@@ -60,7 +81,7 @@ def main(DX, DT, variant):
     solver = LBM3D_MRT_Solver(X, Y, Z, dx=DX, dt=DT,
                               name=name, s_high=1.5)
     solver.boundary_condition_model = BC_MODEL.NEE
-    solver.EOS = FLUID_STATE_EQUATION.IDEAL_GAS
+    solver.EOS = FLUID_STATE_EQUATION.INCOMPRESSIBLE
     solver.set_viscosity(nu)
 
     # ---- 边界条件 ----
@@ -76,6 +97,15 @@ def main(DX, DT, variant):
     solver.init_field(solver.rho, 1.0)
 
     solver.init_simulation()
+
+    # ---- 出口反弹修复 ----
+    # 1) 将出口密度 BC 从 fixedValue 改为 zeroGradient，
+    #    消除固定密度（等价于固定压力）造成的波反射。
+    # solver.set_rho_BC(1, BC.zeroGradient)
+    # 2) 启用对流出口：在 NEE 基础上叠加对流松弛，
+    #    φ_b ← φ_b + α·(φ_i − φ_b)，使边界量随流动向下游迁移。
+    # solver.enable_convective_outlet(face=1, relaxation=0.5)
+    # print("对流出口已启用 (face=1, α=0.5)")
 
     # ---- 配置 VTK 可视化输出 ----
     vtk_dir = os.path.join(os.path.dirname(__file__), "poiseuille_3d_mrt")

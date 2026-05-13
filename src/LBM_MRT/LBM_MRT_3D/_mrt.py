@@ -28,8 +28,30 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
         self.M = ti.field(float, shape=(19, 19))
         self.S = ti.field(float, shape=(19,))
         self.s_high = s_high
+        self._convective_outlet = False
+        self._conv_outlet_face = 1
+        self._conv_outlet_alpha = 0.0
         self._build_mrt_matrix()
         self._init_mrt_params()
+
+    def enable_convective_outlet(self, face=1, relaxation=0.5):
+        """启用对流出口边界条件以消除 NEE 出口的反射现象。
+
+        在标准 NEE 出口后叠加一步对流松弛：
+        ``φ_b(t+dt) = φ_b(t) + α·(φ_i(t) − φ_b(t))``，
+        使边界量随特征速度向下游对流而去，而非被固定密度"反弹"回域内。
+
+        Parameters
+        ----------
+        face : int, default 1
+            出口面索引（0=左, 1=右, 2=前, 3=后, 4=下, 5=上）。
+        relaxation : float, default 0.5
+            松弛因子 α，范围 (0, 1]。α 越大出口越"透明"，
+            但过大会降低稳定性，推荐从 0.3~0.6 开始调试。
+        """
+        self._convective_outlet = True
+        self._conv_outlet_face = face
+        self._conv_outlet_alpha = relaxation
 
     def _build_mrt_matrix(self):
         """使用 QR 分解构建 19×19 正交变换矩阵 M。
@@ -145,6 +167,51 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
             f_post[q] = fq
 
         return f_post
+
+    @ti.func
+    def convective_outlet_face(self, face: ti.template()):
+        """对流出口：对指定面施加 φ_b ← φ_b + α·(φ_i − φ_b) 松弛。
+
+        在 NEE 边界处理后调用，使密度与速度以对流方式向域外迁移，
+        消除固定密度出口造成的压力波反射。
+
+        方向列表（出口面 → 进入域的速度分量索引 → 邻格偏移）：
+        - face=0 (x=0)       : [-1]→[2,8,10,12,14],  interior=x+1
+        - face=1 (x=nx-1)    : [1]→[1,7,9,11,13],     interior=x-1
+        - face=2 (y=0)       : [-1]→[4,9,10,16,18],   interior=y+1
+        - face=3 (y=ny-1)    : [1]→[3,7,8,15,17],      interior=y-1
+        - face=4 (z=0)       : [-1]→[6,13,14,17,18],  interior=z+1
+        - face=5 (z=nz-1)    : [1]→[5,11,12,15,16],    interior=z-1
+        """
+        alpha = self._conv_outlet_alpha
+        if ti.static(face == 0):
+            for j, k in ti.ndrange(self.ny, self.nz):
+                rho_b = self.rho[0, j, k]
+                rho_i = self.rho[1, j, k]
+                self.rho[0, j, k] = rho_b + alpha * (rho_i - rho_b)
+                self.v[0, j, k] = self.v[0, j, k] + alpha * (self.v[1, j, k] - self.v[0, j, k])
+        elif ti.static(face == 1):
+            for j, k in ti.ndrange(self.ny, self.nz):
+                rho_b = self.rho[self.nx - 1, j, k]
+                rho_i = self.rho[self.nx - 2, j, k]
+                self.rho[self.nx - 1, j, k] = rho_b + alpha * (rho_i - rho_b)
+                self.v[self.nx - 1, j, k] = self.v[self.nx - 1, j, k] + alpha * (self.v[self.nx - 2, j, k] - self.v[self.nx - 1, j, k])
+        elif ti.static(face == 2):
+            for i, k in ti.ndrange(self.nx, self.nz):
+                self.rho[i, 0, k] = self.rho[i, 0, k] + alpha * (self.rho[i, 1, k] - self.rho[i, 0, k])
+                self.v[i, 0, k] = self.v[i, 0, k] + alpha * (self.v[i, 1, k] - self.v[i, 0, k])
+        elif ti.static(face == 3):
+            for i, k in ti.ndrange(self.nx, self.nz):
+                self.rho[i, self.ny - 1, k] = self.rho[i, self.ny - 1, k] + alpha * (self.rho[i, self.ny - 2, k] - self.rho[i, self.ny - 1, k])
+                self.v[i, self.ny - 1, k] = self.v[i, self.ny - 1, k] + alpha * (self.v[i, self.ny - 2, k] - self.v[i, self.ny - 1, k])
+        elif ti.static(face == 4):
+            for i, j in ti.ndrange(self.nx, self.ny):
+                self.rho[i, j, 0] = self.rho[i, j, 0] + alpha * (self.rho[i, j, 1] - self.rho[i, j, 0])
+                self.v[i, j, 0] = self.v[i, j, 0] + alpha * (self.v[i, j, 1] - self.v[i, j, 0])
+        elif ti.static(face == 5):
+            for i, j in ti.ndrange(self.nx, self.ny):
+                self.rho[i, j, self.nz - 1] = self.rho[i, j, self.nz - 1] + alpha * (self.rho[i, j, self.nz - 2] - self.rho[i, j, self.nz - 1])
+                self.v[i, j, self.nz - 1] = self.v[i, j, self.nz - 1] + alpha * (self.v[i, j, self.nz - 2] - self.v[i, j, self.nz - 1])
 
     @ti.kernel
     def step_AA_kernel(self):
@@ -355,5 +422,8 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
 
         if ti.static(self.boundary_condition_model == BC_MODEL.NEE):
             self.Boundary_condition_NEE_AA()
+
+        if self._convective_outlet:
+            self.convective_outlet_face(ti.static(self._conv_outlet_face))
 
         self.even_step[None] = 1 - self.even_step[None]
