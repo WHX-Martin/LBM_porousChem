@@ -169,49 +169,78 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
         return f_post
 
     @ti.func
+    def _convective_outlet_update_macro(self, b_idx, i_idx, alpha):
+        """对单一边界格点：松弛宏观量并同步分布函数。
+
+        宏观量更新后必须同步更新分布函数，否则 f 与 ρ/v 不一致会导致
+        下一时间步的宏观量计算错误，在不可压缩 EOS 下尤易发散。
+        """
+        rho_b = self.rho[b_idx]
+        rho_i = self.rho[i_idx]
+        rho_new = rho_b + alpha * (rho_i - rho_b)
+        v_old = self.v[b_idx]
+        v_new = v_old + alpha * (self.v[i_idx] - v_old)
+
+        # 保存修改前的宏观量用于保持非平衡部分
+        for q in ti.static(range(19)):
+            feq_old = self.feq19(q, rho_b, b_idx[0], b_idx[1], b_idx[2])
+            f_noneq = self.f[b_idx][q] - feq_old
+            self.rho[b_idx] = rho_new
+            self.v[b_idx] = v_new
+            feq_new = self.feq19(q, rho_new, b_idx[0], b_idx[1], b_idx[2])
+            self.f[b_idx][q] = feq_new + f_noneq
+            # 恢复待下次迭代
+            self.rho[b_idx] = rho_b
+            self.v[b_idx] = v_old
+        # 最终写入修改后的值
+        self.rho[b_idx] = rho_new
+        self.v[b_idx] = v_new
+
+    @ti.func
     def convective_outlet_face(self, face: ti.template()):
         """对流出口：对指定面施加 φ_b ← φ_b + α·(φ_i − φ_b) 松弛。
 
         在 NEE 边界处理后调用，使密度与速度以对流方式向域外迁移，
         消除固定密度出口造成的压力波反射。
+        修改宏观量后同步更新分布函数以保持一致性，防止不可压缩
+        EOS 下发散。
 
         方向列表（出口面 → 进入域的速度分量索引 → 邻格偏移）：
-        - face=0 (x=0)       : [-1]→[2,8,10,12,14],  interior=x+1
-        - face=1 (x=nx-1)    : [1]→[1,7,9,11,13],     interior=x-1
-        - face=2 (y=0)       : [-1]→[4,9,10,16,18],   interior=y+1
-        - face=3 (y=ny-1)    : [1]→[3,7,8,15,17],      interior=y-1
-        - face=4 (z=0)       : [-1]→[6,13,14,17,18],  interior=z+1
-        - face=5 (z=nz-1)    : [1]→[5,11,12,15,16],    interior=z-1
+        - face=0 (x=0)       : interior=x+1
+        - face=1 (x=nx-1)    : interior=x-1
+        - face=2 (y=0)       : interior=y+1
+        - face=3 (y=ny-1)    : interior=y-1
+        - face=4 (z=0)       : interior=z+1
+        - face=5 (z=nz-1)    : interior=z-1
         """
         alpha = self._conv_outlet_alpha
         if ti.static(face == 0):
             for j, k in ti.ndrange(self.ny, self.nz):
-                rho_b = self.rho[0, j, k]
-                rho_i = self.rho[1, j, k]
-                self.rho[0, j, k] = rho_b + alpha * (rho_i - rho_b)
-                self.v[0, j, k] = self.v[0, j, k] + alpha * (self.v[1, j, k] - self.v[0, j, k])
+                self._convective_outlet_update_macro(
+                    ti.Vector([0, j, k]), ti.Vector([1, j, k]), alpha)
         elif ti.static(face == 1):
             for j, k in ti.ndrange(self.ny, self.nz):
-                rho_b = self.rho[self.nx - 1, j, k]
-                rho_i = self.rho[self.nx - 2, j, k]
-                self.rho[self.nx - 1, j, k] = rho_b + alpha * (rho_i - rho_b)
-                self.v[self.nx - 1, j, k] = self.v[self.nx - 1, j, k] + alpha * (self.v[self.nx - 2, j, k] - self.v[self.nx - 1, j, k])
+                self._convective_outlet_update_macro(
+                    ti.Vector([self.nx - 1, j, k]),
+                    ti.Vector([self.nx - 2, j, k]), alpha)
         elif ti.static(face == 2):
             for i, k in ti.ndrange(self.nx, self.nz):
-                self.rho[i, 0, k] = self.rho[i, 0, k] + alpha * (self.rho[i, 1, k] - self.rho[i, 0, k])
-                self.v[i, 0, k] = self.v[i, 0, k] + alpha * (self.v[i, 1, k] - self.v[i, 0, k])
+                self._convective_outlet_update_macro(
+                    ti.Vector([i, 0, k]), ti.Vector([i, 1, k]), alpha)
         elif ti.static(face == 3):
             for i, k in ti.ndrange(self.nx, self.nz):
-                self.rho[i, self.ny - 1, k] = self.rho[i, self.ny - 1, k] + alpha * (self.rho[i, self.ny - 2, k] - self.rho[i, self.ny - 1, k])
-                self.v[i, self.ny - 1, k] = self.v[i, self.ny - 1, k] + alpha * (self.v[i, self.ny - 2, k] - self.v[i, self.ny - 1, k])
+                self._convective_outlet_update_macro(
+                    ti.Vector([i, self.ny - 1, k]),
+                    ti.Vector([i, self.ny - 2, k]), alpha)
         elif ti.static(face == 4):
             for i, j in ti.ndrange(self.nx, self.ny):
-                self.rho[i, j, 0] = self.rho[i, j, 0] + alpha * (self.rho[i, j, 1] - self.rho[i, j, 0])
-                self.v[i, j, 0] = self.v[i, j, 0] + alpha * (self.v[i, j, 1] - self.v[i, j, 0])
+                self._convective_outlet_update_macro(
+                    ti.Vector([i, j, 0]), ti.Vector([i, j, 1]), alpha)
         elif ti.static(face == 5):
             for i, j in ti.ndrange(self.nx, self.ny):
-                self.rho[i, j, self.nz - 1] = self.rho[i, j, self.nz - 1] + alpha * (self.rho[i, j, self.nz - 2] - self.rho[i, j, self.nz - 1])
-                self.v[i, j, self.nz - 1] = self.v[i, j, self.nz - 1] + alpha * (self.v[i, j, self.nz - 2] - self.v[i, j, self.nz - 1])
+                self._convective_outlet_update_macro(
+                    ti.Vector([i, j, self.nz - 1]),
+                    ti.Vector([i, j, self.nz - 2]), alpha)
 
     @ti.kernel
     def step_AA_kernel(self):
@@ -220,18 +249,22 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
         流场碰撞改用 ``collide_mrt``，标量场（温度/浓度）碰撞保持 SRT 不变。
         """
         even = self.even_step[None]
+        # ========== 1. AA 碰撞 + 迁移（单数组 self.f） ==========
         for idx in ti.grouped(self.solid):
+            # ---流场更新---#
             if self.solid[idx] < 1.0:
+                # ----- 1.1 读取阶段：偶数步从邻居读，奇数步从本格读 -----
                 f_local = ti.Vector([0.0] * 19)
                 for q in ti.static(range(19)):
                     e = self.e19[q]
                     opp_q = self.LR[q]
-                    if even == 0:
+                    if even == 0:  # 偶数步：从邻居读取
                         ip = self.periodic_index(idx - e)
                         f_local[q] = self.f[ip][q]
-                    else:
+                    else:  # 奇数步：从本格读取
                         f_local[q] = self.f[idx][opp_q]
 
+                # 计算宏观量
                 rho = 0.0
                 v = ti.Vector([0.0, 0.0, 0.0])
                 for q in ti.static(range(19)):
@@ -244,6 +277,7 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
                 else:
                     self.v[idx] = v
 
+                # 多孔介质区域速度修正
                 if ti.static(self.PORO):
                     if self.solid[idx] > 0.0:
                         Dc, Fc = 0.0, 0.0
@@ -267,6 +301,7 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
                             v_mag = ti.math.length(v)
                             v /= (c0 + ti.sqrt(c0**2 + c1 * v_mag))
 
+                # ----- 1.2 MRT 碰撞 + 体力源项（GUO） -----
                 f_post = self.collide_mrt(f_local, rho, idx)
 
                 f_collided = ti.Vector([0.0] * 19)
@@ -275,155 +310,183 @@ class LBM3D_MRT_EVOLUTION(LBM3D_EVOLUTION):
                 self.drho[idx] = 0.0
                 for q in ti.static(range(19)):
                     fq = f_post[q]
-                    fq += self.forceTermGuo(q, idx, F)
-                    fq += self.feq19(q, drho, idx[0], idx[1], idx[2])
+                    fq += self.forceTermGuo(q, idx, F)  # 力源项
+                    if self.EOS == FLUID_STATE_EQUATION.IDEAL_GAS:  # 只有理想气体才需要考虑密度源项导致的非平衡修正
+                        fq += self.feq19(q, drho, idx[0], idx[1], idx[2])  # 密度源项
                     f_collided[q] = fq
 
+                # ----- 1.3 写入阶段（AA 迁移，写回 self.f） -----
                 for q in ti.static(range(19)):
                     e = self.e19[q]
                     opp_q = self.LR[q]
-                    if even == 0:
+                    if even == 0:  # 偶数步：写邻居
                         ip = self.periodic_index(idx + e)
                         self.f[ip][opp_q] = f_collided[q]
-                    else:
+                    else:  # 奇数步：写本地
                         self.f[idx][q] = f_collided[q]
 
+            # ---标量场更新---#
             g_local = ti.Vector([0.0] * 7)
             g_collided = ti.Vector([0.0] * 7)
             S_local = 0.0
             dS_local = 0.0
             tau_local = 0.0
-
+            # 温度场更新
+            ## 流体温度场
             if ti.static(self.TEMPERATURE):
                 if self.t[None] > self.TF_delay[None]:
                     if self.solid[idx] < 1:
+                        # 读取离散速度分量
                         for q in ti.static(range(7)):
                             e = self.e7[q]
                             opp_q = self.LR[q]
-                            if even == 0:
+                            if even == 0:  # 偶数步：从邻居读取
                                 ip = self.periodic_index(idx - e)
                                 g_local[q] = self.TF.g[ip][q]
-                            else:
+                            else:  # 奇数步：从本格读取
                                 g_local[q] = self.TF.g[idx][opp_q]
+                        # 计算宏观量
                         S_local = 0.0
                         for q in ti.static(range(7)):
                             S_local += g_local[q]
                         self.TF.S[idx] = S_local
+                        # 碰撞
                         tau_local = self.TF.tau(idx)
                         dS_local = self.TF.dS[idx]
                         for q in ti.static(range(7)):
                             geq = self.TF.geq7(q, S_local, idx[0], idx[1], idx[2])
-                            gq = g_local[q] - (g_local[q] - geq) / tau_local
-                            gq += self.TF.geq7(q, dS_local, idx[0], idx[1], idx[2])
+                            gq = g_local[q] - (g_local[q] - geq) / tau_local  # 碰撞项
+                            gq += self.TF.geq7(q, dS_local, idx[0], idx[1], idx[2])  # 微观源项
                             g_collided[q] = gq
+                        # 更新场
                         for q in ti.static(range(7)):
                             e = self.e7[q]
                             opp_q = self.LR[q]
-                            if even == 0:
+                            if even == 0:  # 偶数步：写邻居
                                 ip = self.periodic_index(idx + e)
                                 self.TF.g[ip][opp_q] = g_collided[q]
-                            else:
+                            else:  # 奇数步：写本地
                                 self.TF.g[idx][q] = g_collided[q]
 
+            ## 固体温度场
             if ti.static(self.TEMPERATURE):
                 if self.t[None] > self.TS_delay[None]:
                     if self.solid[idx] > 0:
+                        # 读取离散速度分量
                         for q in ti.static(range(7)):
                             e = self.e7[q]
                             opp_q = self.LR[q]
-                            if even == 0:
+                            if even == 0:  # 偶数步：从邻居读取
                                 ip = self.periodic_index(idx - e)
                                 g_local[q] = self.TS.g[ip][q]
-                            else:
+                            else:  # 奇数步：从本格读取
                                 g_local[q] = self.TS.g[idx][opp_q]
+                        # 计算宏观量
                         S_local = 0.0
                         for q in ti.static(range(7)):
                             S_local += g_local[q]
                         self.TS.S[idx] = S_local
+                        # 碰撞
                         tau_local = self.TS.tau(idx)
                         dS_local = self.TS.dS[idx]
                         for q in ti.static(range(7)):
                             geq = self.TS.geq7(q, S_local, idx[0], idx[1], idx[2])
-                            gq = g_local[q] - (g_local[q] - geq) / tau_local
-                            gq += self.TS.geq7(q, dS_local, idx[0], idx[1], idx[2])
+                            gq = g_local[q] - (g_local[q] - geq) / tau_local  # 碰撞项
+                            gq += self.TS.geq7(q, dS_local, idx[0], idx[1], idx[2])  # 微观源项
                             g_collided[q] = gq
+                        # 更新场
                         for q in ti.static(range(7)):
                             e = self.e7[q]
                             opp_q = self.LR[q]
-                            if even == 0:
+                            if even == 0:  # 偶数步：写邻居
                                 ip = self.periodic_index(idx + e)
                                 self.TS.g[ip][opp_q] = g_collided[q]
-                            else:
+                            else:  # 奇数步：写本地
                                 self.TS.g[idx][q] = g_collided[q]
 
+            # 浓度场更新
             if ti.static(self.CHEMISTRY):
                 if self.t[None] > self.chemistry_field_delay[None]:
-                    self.rhos[idx] = 0.0
+                    self.rhos[idx] = 0.0  # 更新固相密度场
                     Yall = 0.0
                     for specie in ti.static(list(self.species)):
                         if ti.static(not specie.FIX):
+                            # 流体组分更新
                             if self.solid[idx] < 1:
+                                # 读取离散速度分量
                                 for q in ti.static(range(7)):
                                     e = self.e7[q]
                                     opp_q = self.LR[q]
-                                    if even == 0:
+                                    if even == 0:  # 偶数步：从邻居读取
                                         ip = self.periodic_index(idx - e)
                                         g_local[q] = specie.g[ip][q]
-                                    else:
+                                    else:  # 奇数步：从本格读取
                                         g_local[q] = specie.g[idx][opp_q]
+                                # 计算宏观量
                                 S_local = 0.0
                                 for q in ti.static(range(7)):
                                     S_local += g_local[q]
-                                if S_local < -self.tol:
+                                if S_local < -self.tol:  # 数值误差可能导致负值，强制修正为0
                                     S_local = -self.tol
                                 specie.S[idx] = S_local
                                 Yall += specie.S[idx]
+                                # 碰撞
                                 tau_local = specie.tau(idx)
-                                dS_local = specie.dS[idx] / self.rho[idx]
+                                dS_local = specie.dS[idx] / self.rho[idx]  # 转化为质量分数的微观源项
                                 for q in ti.static(range(7)):
                                     geq = specie.geq7(q, S_local, idx[0], idx[1], idx[2])
-                                    gq = g_local[q] - (g_local[q] - geq) / tau_local
-                                    gq += specie.geq7(q, dS_local, idx[0], idx[1], idx[2])
+                                    gq = g_local[q] - (g_local[q] - geq) / tau_local  # 碰撞项
+                                    gq += specie.geq7(q, dS_local, idx[0], idx[1], idx[2])  # 添加下一帧的微观源项
                                     g_collided[q] = gq
+                                # 更新场 下一帧的分布函数
                                 for q in ti.static(range(7)):
                                     e = self.e7[q]
                                     opp_q = self.LR[q]
-                                    if even == 0:
+                                    if even == 0:  # 偶数步：写邻居
                                         ip = self.periodic_index(idx + e)
                                         specie.g[ip][opp_q] = g_collided[q]
-                                    else:
+                                    else:  # 奇数步：写本地
                                         specie.g[idx][q] = g_collided[q]
                             else:
+                                # 固体组分更新（仅源项，假设固体物种不迁移）
                                 dS_local = specie.dS[idx]
                                 specie.S[idx] += dS_local
-                                self.rhos[idx] += specie.S[idx]
+                                self.rhos[idx] += specie.S[idx]  # 更新固相密度场
                     for specie in ti.static(list(self.species)):
                         if ti.static(not specie.FIX):
-                            specie.S[idx] /= Yall
+                            specie.S[idx] /= Yall  # 归一化处理
                     self.solid[idx] = self.rhos[idx] / self.rhos0[idx] if self.rhos0[idx] > 0 else 0.0
 
+            # 更新源项场
+            ## 温度场源项
             if ti.static(self.TEMPERATURE):
                 if self.t[None] > self.TF_delay[None] and self.t[None] > self.TS_delay[None]:
                     self.TS.dS[idx] = 0.0
                     self.TF.dS[idx] = 0.0
-                    if self.solid[idx] > 0:
-                        if self.solid[idx] < 1:
+                    if self.solid[idx] > 0:  # 有固体
+                        # 流固热交换
+                        if self.solid[idx] < 1:  # 有流体
                             dH = self.TS.exchangeCoef[idx] * self.TS.exchangeSurface[idx] * (
                                 self.TF.physical_value(self.TF.S[idx]) - self.TS.physical_value(self.TS.S[idx])
                             ) * self.dt
-                            self.TS.dS[idx] += dH / self.TS.capacity_m(idx) / self.rhos[idx] / self.TS.v_scale
-                            self.TF.dS[idx] += -dH / self.TF.capacity_m(idx) / self.rho[idx] / self.TF.v_scale
+                            self.TS.dS[idx] += dH / self.TS.capacity_m(idx) / self.rhos[idx] / self.TS.v_scale  # 归一化温度变化
+                            self.TF.dS[idx] += -dH / self.TF.capacity_m(idx) / self.rho[idx] / self.TF.v_scale  # 归一化温度变化
+                        # 辐射
                         if ti.static(self.RADIATION):
-                            self.TS.dS[idx] += self.TS.radiation(idx) * self.dt / self.TS.capacity_m(idx) / self.rhos[idx] / self.TS.v_scale
+                            self.TS.dS[idx] += self.TS.radiation(idx) * self.dt / self.TS.capacity_m(idx) / self.rhos[idx] / self.TS.v_scale  # 归一化温度变化
 
+            ## 化学反应源项
             if ti.static(self.CHEMISTRY):
                 if self.t[None] > self.chemistry_field_delay[None]:
-                    self.reactions.update_dS(idx)
+                    self.reactions.update_dS(idx)  # 根据当前状态计算下一帧的源项
 
+        # ========== 2. 边界条件（仅 NEE） ==========
         if ti.static(self.boundary_condition_model == BC_MODEL.NEE):
             self.Boundary_condition_NEE_AA()
 
+        # ========== 3. 对流出口松弛 ==========
         if self._convective_outlet:
             self.convective_outlet_face(ti.static(self._conv_outlet_face))
 
+        # ========== 4. 更新 ET 奇偶步标记 ==========
         self.even_step[None] = 1 - self.even_step[None]
